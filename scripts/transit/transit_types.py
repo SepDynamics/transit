@@ -1,8 +1,9 @@
 """Transit-native data models used by the scaffold refactor."""
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional
 from zoneinfo import ZoneInfo
 
@@ -30,20 +31,18 @@ def normalize_trip_schedule_relationship(value: Any) -> Optional[str]:
 
 
 def parse_gtfs_time_to_seconds(value: str | None) -> Optional[int]:
-    if not value:
+    if not value or not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}:[0-9]{2}", value.strip()):
         return None
-    parts = value.split(":")
-    if len(parts) != 3:
-        return None
-    try:
-        hours = int(parts[0])
-        minutes = int(parts[1])
-        seconds = int(parts[2])
-    except ValueError:
-        return None
-    if minutes < 0 or minutes >= 60 or seconds < 0 or seconds >= 60:
+    hours, minutes, seconds = map(int, value.split(":"))
+    if hours > 47 or minutes >= 60 or seconds >= 60:
         return None
     return (hours * 3600) + (minutes * 60) + seconds
+
+
+def gtfs_service_day_start(service_date: date, zone: ZoneInfo | timezone) -> int:
+    """Return noon in the feed timezone minus twelve elapsed hours."""
+    noon = datetime.combine(service_date, time(12), tzinfo=zone)
+    return int(noon.timestamp()) - 12 * 3600
 
 
 def _string_or_default(value: Any, default: str = "") -> str:
@@ -189,6 +188,38 @@ class GTFSCalendarService:
     sunday: int = 0
 
 
+@dataclass(frozen=True)
+class GTFSAgency:
+    agency_id: Optional[str]
+    name: Optional[str]
+    url: Optional[str]
+    timezone_name: Optional[str]
+    language: Optional[str]
+
+
+@dataclass(frozen=True)
+class GTFSFeedInfo:
+    publisher_name: Optional[str]
+    publisher_url: Optional[str]
+    language: Optional[str]
+    start_date: Optional[str]
+    end_date: Optional[str]
+    version: Optional[str]
+
+
+@dataclass(frozen=True)
+class GTFSFrequency:
+    start_time: str
+    end_time: str
+    start_seconds: int
+    end_seconds: int
+    headway_seconds: int
+    exact_times: bool
+
+    def departures(self) -> range:
+        return range(self.start_seconds, self.end_seconds, self.headway_seconds)
+
+
 @dataclass
 class GTFSShapePoint:
     shape_id: str
@@ -207,7 +238,11 @@ class GTFSStaticCatalog:
     transfers: List[GTFSTransfer] = field(default_factory=list)
     calendar: Dict[str, GTFSCalendarService] = field(default_factory=dict)
     shapes: Dict[str, List[GTFSShapePoint]] = field(default_factory=dict)
-    _active_service_ids_cache: Dict[str, set[str]] = field(default_factory=dict, init=False, repr=False)
+    agencies: List[GTFSAgency] = field(default_factory=list)
+    feed_info: List[GTFSFeedInfo] = field(default_factory=list)
+    calendar_exceptions: Dict[date, Dict[str, int]] = field(default_factory=dict)
+    frequencies_by_trip: Dict[str, List[GTFSFrequency]] = field(default_factory=dict)
+    _active_service_ids_cache: Dict[str, frozenset[str]] = field(default_factory=dict, init=False, repr=False)
     _route_window_cache: Dict[tuple[str, Optional[int], str], Optional[tuple[int, int]]] = field(
         default_factory=dict,
         init=False,
@@ -269,12 +304,19 @@ class GTFSStaticCatalog:
                 continue
             if direction_id is not None and trip.direction_id != direction_id:
                 continue
-            stop_times = self.stop_times_by_trip.get(trip.trip_id, [])
-            if not stop_times:
+            frequencies = self.frequencies_by_trip.get(trip.trip_id)
+            if frequencies:
+                for period in frequencies:
+                    if period.exact_times:
+                        departures.extend(period.departures())
                 continue
-            departure_seconds = stop_times[0].departure_seconds() or stop_times[0].arrival_seconds()
-            if departure_seconds is not None:
-                departures.append(departure_seconds)
+            stop_times = self.stop_times_by_trip.get(trip.trip_id, [])
+            if stop_times:
+                departure = stop_times[0].departure_seconds()
+                if departure is None:
+                    departure = stop_times[0].arrival_seconds()
+                if departure is not None:
+                    departures.append(departure)
         departures.sort()
         return departures
 
@@ -394,12 +436,12 @@ class GTFSStaticCatalog:
         trip_id: str | None,
         *,
         service_date: Optional[str],
-        timezone_name: str = "UTC",
+        timezone_name: str | None = None,
         stop_sequence: Optional[int] = None,
         stop_id: Optional[str] = None,
         event: str = "arrival",
     ) -> Optional[int]:
-        if not service_date:
+        if not service_date or trip_id in self.frequencies_by_trip:
             return None
         stop_time = self.find_stop_time(trip_id, stop_sequence=stop_sequence, stop_id=stop_id)
         if not stop_time:
@@ -409,18 +451,10 @@ class GTFSStaticCatalog:
             scheduled_seconds = stop_time.departure_seconds() if event == "arrival" else stop_time.arrival_seconds()
         if scheduled_seconds is None:
             return None
-        try:
-            base_date = datetime.strptime(service_date, "%Y%m%d").date()
-        except ValueError:
+        base_date = parse_gtfs_date(service_date)
+        if base_date is None:
             return None
-        day_offset, seconds_of_day = divmod(scheduled_seconds, 24 * 3600)
-        scheduled_date = base_date + timedelta(days=day_offset)
-        try:
-            zone = ZoneInfo(timezone_name)
-        except Exception:
-            zone = timezone.utc
-        midnight = datetime.combine(scheduled_date, datetime.min.time(), tzinfo=zone)
-        return int(midnight.timestamp()) + seconds_of_day
+        return gtfs_service_day_start(base_date, self.service_timezone(timezone_name)) + scheduled_seconds
 
     def trip_schedule_window_seconds(self, trip_id: str | None) -> Optional[tuple[int, int]]:
         if not trip_id:
@@ -430,8 +464,12 @@ class GTFSStaticCatalog:
             return None
         first_stop = stop_times[0]
         last_stop = stop_times[-1]
-        start_seconds = first_stop.departure_seconds() or first_stop.arrival_seconds()
-        end_seconds = last_stop.arrival_seconds() or last_stop.departure_seconds()
+        start_seconds = first_stop.departure_seconds()
+        if start_seconds is None:
+            start_seconds = first_stop.arrival_seconds()
+        end_seconds = last_stop.arrival_seconds()
+        if end_seconds is None:
+            end_seconds = last_stop.departure_seconds()
         if start_seconds is None and end_seconds is None:
             return None
         if start_seconds is None:
@@ -447,33 +485,31 @@ class GTFSStaticCatalog:
         trip_id: str | None,
         *,
         service_date: Optional[str],
-        timezone_name: str = "UTC",
+        timezone_name: str | None = None,
     ) -> Optional[tuple[int, int]]:
-        if not trip_id or not service_date:
+        if not trip_id or not service_date or trip_id in self.frequencies_by_trip:
             return None
         window_seconds = self.trip_schedule_window_seconds(trip_id)
         if not window_seconds:
             return None
-        try:
-            base_date = datetime.strptime(service_date, "%Y%m%d").date()
-        except ValueError:
+        base_date = parse_gtfs_date(service_date)
+        if base_date is None:
             return None
-        try:
-            zone = ZoneInfo(timezone_name)
-        except Exception:
-            zone = timezone.utc
-
+        origin = gtfs_service_day_start(base_date, self.service_timezone(timezone_name))
         start_seconds, end_seconds = window_seconds
-        start_day_offset, start_seconds_of_day = divmod(start_seconds, 24 * 3600)
-        end_day_offset, end_seconds_of_day = divmod(end_seconds, 24 * 3600)
-        start_date = base_date + timedelta(days=start_day_offset)
-        end_date = base_date + timedelta(days=end_day_offset)
-        start_midnight = datetime.combine(start_date, datetime.min.time(), tzinfo=zone)
-        end_midnight = datetime.combine(end_date, datetime.min.time(), tzinfo=zone)
-        return (
-            int(start_midnight.timestamp()) + start_seconds_of_day,
-            int(end_midnight.timestamp()) + end_seconds_of_day,
-        )
+        return origin + start_seconds, origin + end_seconds
+
+    @property
+    def has_service_calendar(self) -> bool:
+        return bool(self.calendar or self.calendar_exceptions)
+
+    def service_timezone(self, timezone_name: str | None = None) -> ZoneInfo | timezone:
+        if timezone_name is None:
+            timezone_name = next((agency.timezone_name for agency in self.agencies if agency.timezone_name), "UTC")
+        try:
+            return ZoneInfo(timezone_name)
+        except (ValueError, KeyError):
+            return timezone.utc
 
     def route_service_window(
         self,
@@ -487,10 +523,7 @@ class GTFSStaticCatalog:
         cache_key = (route_id, direction_id, service_date.isoformat())
         if cache_key in self._route_window_cache:
             return self._route_window_cache[cache_key]
-        if not self.calendar:
-            self._route_window_cache[cache_key] = None
-            return None
-        active_service_ids = self._active_service_ids(service_date)
+        active_service_ids = self.active_service_ids(service_date)
         if not active_service_ids:
             self._route_window_cache[cache_key] = None
             return None
@@ -503,17 +536,20 @@ class GTFSStaticCatalog:
                 continue
             if trip.service_id not in active_service_ids:
                 continue
-            stop_times = self.stop_times_by_trip.get(trip.trip_id, [])
-            if not stop_times:
+            window = self.trip_schedule_window_seconds(trip.trip_id)
+            if window is None:
                 continue
-            first_stop = stop_times[0]
-            last_stop = stop_times[-1]
-            departure_seconds = first_stop.departure_seconds() or first_stop.arrival_seconds()
-            arrival_seconds = last_stop.arrival_seconds() or last_stop.departure_seconds()
-            if departure_seconds is None and arrival_seconds is None:
-                continue
-            start_seconds.append(departure_seconds if departure_seconds is not None else arrival_seconds)
-            end_seconds.append(arrival_seconds if arrival_seconds is not None else departure_seconds)
+            start, end = window
+            frequencies = self.frequencies_by_trip.get(trip.trip_id)
+            if frequencies:
+                start_seconds.extend(period.start_seconds for period in frequencies)
+                end_seconds.extend(
+                    (period.departures()[-1] if period.exact_times else period.end_seconds) + end - start
+                    for period in frequencies
+                )
+            else:
+                start_seconds.append(start)
+                end_seconds.append(end)
         window = (min(start_seconds), max(end_seconds)) if start_seconds and end_seconds else None
         self._route_window_cache[cache_key] = window
         return window
@@ -524,37 +560,27 @@ class GTFSStaticCatalog:
         *,
         direction_id: Optional[int],
         timestamp_ms: int,
-        timezone_name: str = "UTC",
+        timezone_name: str | None = None,
         padding_seconds: int = 1800,
     ) -> bool:
         if not route_id or route_id in {"network", "unassigned"}:
             return True
-        if not self.calendar:
+        if not self.has_service_calendar:
             return True
-        try:
-            zone = ZoneInfo(timezone_name)
-        except Exception:
-            zone = timezone.utc
-        local_dt = datetime.fromtimestamp(timestamp_ms / 1000.0, tz=zone)
-        current_date = local_dt.date()
-        seconds_of_day = (local_dt.hour * 3600) + (local_dt.minute * 60) + local_dt.second
-
-        current_window = self.route_service_window(route_id, direction_id=direction_id, service_date=current_date)
-        if current_window:
-            start_seconds, end_seconds = current_window
-            if (start_seconds - padding_seconds) <= seconds_of_day <= (end_seconds + padding_seconds):
-                return True
-
-        previous_date = current_date - timedelta(days=1)
-        previous_window = self.route_service_window(route_id, direction_id=direction_id, service_date=previous_date)
-        if previous_window:
-            start_seconds, end_seconds = previous_window
-            rollover_seconds = seconds_of_day + (24 * 3600)
-            if (start_seconds - padding_seconds) <= rollover_seconds <= (end_seconds + padding_seconds):
+        zone = self.service_timezone(timezone_name)
+        timestamp = timestamp_ms // 1000
+        current_date = datetime.fromtimestamp(timestamp, tz=zone).date()
+        for offset in (0, -1, -2, 1):
+            service_date = current_date + timedelta(days=offset)
+            elapsed = timestamp - gtfs_service_day_start(service_date, zone)
+            if not -padding_seconds <= elapsed < 48 * 3600 + padding_seconds:
+                continue
+            window = self.route_service_window(route_id, direction_id=direction_id, service_date=service_date)
+            if window and window[0] - padding_seconds <= elapsed <= window[1] + padding_seconds:
                 return True
         return False
 
-    def _active_service_ids(self, service_date: date) -> set[str]:
+    def active_service_ids(self, service_date: date) -> frozenset[str]:
         cache_key = service_date.isoformat()
         if cache_key in self._active_service_ids_cache:
             return self._active_service_ids_cache[cache_key]
@@ -563,13 +589,18 @@ class GTFSStaticCatalog:
             for service in self.calendar.values()
             if service.service_id and _calendar_service_active_on(service, service_date)
         }
-        self._active_service_ids_cache[cache_key] = active_ids
-        return active_ids
+        for service_id, exception in self.calendar_exceptions.get(service_date, {}).items():
+            if exception == 1:
+                active_ids.add(service_id)
+            elif exception == 2:
+                active_ids.discard(service_id)
+        self._active_service_ids_cache[cache_key] = frozenset(active_ids)
+        return self._active_service_ids_cache[cache_key]
 
 
 def _calendar_service_active_on(service: GTFSCalendarService, service_date: date) -> bool:
-    start_date = _parse_compact_date(service.start_date)
-    end_date = _parse_compact_date(service.end_date)
+    start_date = parse_gtfs_date(service.start_date)
+    end_date = parse_gtfs_date(service.end_date)
     if start_date and service_date < start_date:
         return False
     if end_date and service_date > end_date:
@@ -586,11 +617,11 @@ def _calendar_service_active_on(service: GTFSCalendarService, service_date: date
     return bool(weekday_flags[service_date.weekday()])
 
 
-def _parse_compact_date(value: str | None) -> Optional[date]:
-    if not value:
+def parse_gtfs_date(value: str | None) -> Optional[date]:
+    if not value or not re.fullmatch(r"[0-9]{8}", value):
         return None
     try:
-        return datetime.strptime(value, "%Y%m%d").date()
+        return date.fromisoformat(value)
     except ValueError:
         return None
 

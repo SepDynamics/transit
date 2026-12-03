@@ -352,9 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Archive GTFS and GTFS-RT feeds locally for a configured transit agency"
     )
     parser.add_argument("--agency", default=os.getenv("TRANSIT_AGENCY", adapter.key))
-    parser.add_argument(
-        "--root-dir", default=os.getenv("TRANSIT_ARCHIVE_ROOT", adapter.archive_root)
-    )
+    parser.add_argument("--root-dir", default=os.getenv("TRANSIT_ARCHIVE_ROOT"))
     parser.add_argument(
         "--interval",
         type=float,
@@ -386,45 +384,45 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--system-name", default=os.getenv("TRANSIT_SYSTEM_NAME", adapter.system_name)
+        "--system-name", default=os.getenv("TRANSIT_SYSTEM_NAME")
     )
     parser.add_argument(
         "--static-filename",
-        default=os.getenv("TRANSIT_STATIC_FILENAME", adapter.static_feed_filename),
+        default=os.getenv("TRANSIT_STATIC_FILENAME"),
     )
     parser.add_argument(
         "--vehicle-positions-filename",
         default=os.getenv(
-            "TRANSIT_VEHICLE_POSITIONS_FILENAME", adapter.vehicle_positions_filename
+            "TRANSIT_VEHICLE_POSITIONS_FILENAME"
         ),
     )
     parser.add_argument(
         "--trip-updates-filename",
         default=os.getenv(
-            "TRANSIT_TRIP_UPDATES_FILENAME", adapter.trip_updates_filename
+            "TRANSIT_TRIP_UPDATES_FILENAME"
         ),
     )
     parser.add_argument(
         "--alerts-filename",
-        default=os.getenv("TRANSIT_ALERTS_FILENAME", adapter.alerts_filename),
+        default=os.getenv("TRANSIT_ALERTS_FILENAME"),
     )
     parser.add_argument(
         "--static-url",
-        default=os.getenv("TRANSIT_STATIC_GTFS_URL", adapter.static_url or ""),
+        default=os.getenv("TRANSIT_STATIC_GTFS_URL"),
     )
     parser.add_argument(
         "--vehicle-positions-url",
         default=os.getenv(
-            "TRANSIT_VEHICLE_POSITIONS_URL", adapter.vehicle_positions_url or ""
+            "TRANSIT_VEHICLE_POSITIONS_URL"
         ),
     )
     parser.add_argument(
         "--trip-updates-url",
-        default=os.getenv("TRANSIT_TRIP_UPDATES_URL", adapter.trip_updates_url or ""),
+        default=os.getenv("TRANSIT_TRIP_UPDATES_URL"),
     )
     parser.add_argument(
         "--alerts-url",
-        default=os.getenv("TRANSIT_ALERTS_URL", adapter.alerts_url or ""),
+        default=os.getenv("TRANSIT_ALERTS_URL"),
     )
     parser.add_argument("--once", action="store_true")
     return parser
@@ -440,7 +438,7 @@ def main() -> int:
     cfg = TransitAgencyArchiveConfig(
         agency_key=adapter.key,
         system_name=str(args.system_name or adapter.system_name),
-        root_dir=Path(args.root_dir).resolve(),
+        root_dir=Path(args.root_dir or adapter.archive_root).resolve(),
         interval_seconds=max(1.0, float(args.interval)),
         timeout_seconds=max(1.0, float(args.timeout_seconds)),
         static_refresh_seconds=max(60, int(args.static_refresh_seconds)),
@@ -452,10 +450,10 @@ def main() -> int:
             args.trip_updates_filename or adapter.trip_updates_filename
         ),
         alerts_filename=str(args.alerts_filename or adapter.alerts_filename),
-        static_url=_optional_url(args.static_url),
-        vehicle_positions_url=_optional_url(args.vehicle_positions_url),
-        trip_updates_url=_optional_url(args.trip_updates_url),
-        alerts_url=_optional_url(args.alerts_url),
+        static_url=_optional_url(args.static_url or adapter.static_url),
+        vehicle_positions_url=_optional_url(args.vehicle_positions_url or adapter.vehicle_positions_url),
+        trip_updates_url=_optional_url(args.trip_updates_url or adapter.trip_updates_url),
+        alerts_url=_optional_url(args.alerts_url or adapter.alerts_url),
         write_history=not bool(args.current_only),
         retention_days=max(0, int(args.retention_days)),
     )

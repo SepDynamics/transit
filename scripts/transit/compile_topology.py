@@ -158,6 +158,7 @@ def compile_gtfs_topology(
     max_nearby_walk_meters: float = 250.0,
     walking_speed_mps: float = 1.2,
     station_transfer_floor_seconds: int = 60,
+    normalize_stop_times: bool = False,
 ) -> CompiledTopology:
     """Stream a zip/directory GTFS feed into the advisory topology API."""
 
@@ -180,7 +181,7 @@ def compile_gtfs_topology(
             ride_edge_stats,
             routes_by_stop,
             stop_time_count,
-        ) = _stream_stop_times(feed, trips, stops)
+        ) = _stream_stop_times(feed, trips, stops, normalize=normalize_stop_times)
 
     ride_edges = _build_ride_edges(ride_edge_stats)
     transfer_edges, transfer_counts = _build_transfer_edges(
@@ -235,6 +236,7 @@ def compile_and_save_gtfs_topology(
     max_nearby_walk_meters: float = 250.0,
     walking_speed_mps: float = 1.2,
     station_transfer_floor_seconds: int = 60,
+    normalize_stop_times: bool = False,
 ) -> CompiledTopology:
     """Compile and atomically replace a deterministic JSON or JSON-gzip artifact."""
 
@@ -248,6 +250,7 @@ def compile_and_save_gtfs_topology(
         max_nearby_walk_meters=max_nearby_walk_meters,
         walking_speed_mps=walking_speed_mps,
         station_transfer_floor_seconds=station_transfer_floor_seconds,
+        normalize_stop_times=normalize_stop_times,
     )
     _atomic_save(compiled, destination_path)
     return compiled
@@ -352,6 +355,8 @@ def _stream_stop_times(
     feed: _GTFSFeed,
     trips: Mapping[str, GTFSTrip],
     stops: Mapping[str, GTFSStop],
+    *,
+    normalize: bool = False,
 ) -> Tuple[
     Dict[str, PatternSignature],
     set[PatternSignature],
@@ -412,7 +417,15 @@ def _stream_stop_times(
         current_rows = []
 
     required_columns = {"trip_id", "stop_id", "stop_sequence"}
-    for row, line_number in _table_rows(feed, "stop_times.txt", required_columns, required=True):
+    rows = _table_rows(feed, "stop_times.txt", required_columns, required=True)
+    if normalize:
+        # Opt-in for validated feeds with interleaved trips. Retain source line
+        # numbers so invalid sequences and references still identify their rows.
+        rows = sorted(rows, key=lambda item: (
+            _required_text(item[0], "trip_id", "stop_times.txt", item[1]),
+            _required_int(item[0], "stop_sequence", "stop_times.txt", item[1]),
+        ))
+    for row, line_number in rows:
         trip_id = _required_text(row, "trip_id", "stop_times.txt", line_number)
         stop_id = _required_text(row, "stop_id", "stop_times.txt", line_number)
         sequence = _required_int(row, "stop_sequence", "stop_times.txt", line_number)
@@ -926,6 +939,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("output", help="destination .json or .json.gz artifact")
     parser.add_argument("--feed-label", help="stable feed label stored in the artifact")
     parser.add_argument(
+        "--normalize-stop-times", action="store_true",
+        help="sort interleaved or out-of-order stop times before compiling",
+    )
+    parser.add_argument(
         "--max-nearby-walk-meters",
         type=float,
         default=250.0,
@@ -957,6 +974,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             max_nearby_walk_meters=args.max_nearby_walk_meters,
             walking_speed_mps=args.walking_speed_mps,
             station_transfer_floor_seconds=args.station_transfer_floor_seconds,
+            normalize_stop_times=args.normalize_stop_times,
         )
     except (OSError, TopologyCompileError) as exc:
         parser.exit(2, f"error: {exc}\n")

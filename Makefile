@@ -120,3 +120,9 @@ clean:
 	find . -type d -name '__pycache__' -prune -exec rm -rf {} +
 	rm -rf apps/frontend/node_modules apps/frontend/dist .pytest_cache
 	rm -f manifold_engine*.so
+
+.PHONY: check-transit-agency-package
+PACKAGE_DIR ?= output/$(AGENCY)/package
+
+check-transit-agency-package:
+	@$(PYTHON) -m scripts.transit.agency_package --agency "$(AGENCY)" "$(PACKAGE_DIR)"

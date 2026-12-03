@@ -22,6 +22,10 @@ class TransitAgencyAdapter:
     trip_updates_url: Optional[str] = None
     alerts_url: Optional[str] = None
     source_name: Optional[str] = None
+    supports_vehicle_positions: bool = True
+    supports_trip_updates: bool = True
+    supports_alerts: bool = True
+    supports_realtime: bool = True
 
     def archive_root_path(self) -> Path:
         return Path(self.archive_root)
@@ -49,6 +53,24 @@ class TransitAgencyAdapter:
         if self.alerts_url:
             configured["alerts"] = self.alerts_url
         return configured
+
+    def capability_flags(self) -> Dict[str, bool]:
+        return {
+            "supports_vehicle_positions": self.supports_vehicle_positions,
+            "supports_trip_updates": self.supports_trip_updates,
+            "supports_alerts": self.supports_alerts,
+            "supports_realtime": self.supports_realtime,
+        }
+
+    def default_runtime_feed_paths(self) -> Dict[str, Optional[str]]:
+        """Return only feeds the adapter explicitly supports and publishes."""
+        paths = self.default_feed_paths()
+        return {
+            "static_gtfs": paths["static_gtfs"],
+            "vehicle_positions": paths["vehicle_positions"] if self.supports_vehicle_positions else None,
+            "trip_updates": paths["trip_updates"] if self.supports_trip_updates else None,
+            "alerts": paths["alerts"] if self.supports_alerts else None,
+        }
 
 
 TRANSIT_AGENCY_ADAPTERS: Dict[str, TransitAgencyAdapter] = {
@@ -79,6 +101,19 @@ TRANSIT_AGENCY_ADAPTERS: Dict[str, TransitAgencyAdapter] = {
         trip_updates_url="https://api.goswift.ly/real-time/lametro/gtfs-rt-trip-updates?format=json",
         alerts_url="https://api.goswift.ly/real-time/lametro/gtfs-rt-alerts",
         source_name="Los Angeles County Metropolitan Transportation Authority",
+    ),
+    "broomecounty": TransitAgencyAdapter(
+        key="broomecounty",
+        system_name="BC Transit",
+        timezone_name="America/New_York",
+        archive_root="data/feeds/broomecounty",
+        static_feed_filename="BCT_GTFS.zip",
+        static_url="https://www.gobroomecounty.com/sites/default/files/dept/transit/BCT_GTFS.zip",
+        source_name="Broome County Department of Public Transportation",
+        supports_vehicle_positions=False,
+        supports_trip_updates=False,
+        supports_alerts=False,
+        supports_realtime=False,
     ),
 }
 

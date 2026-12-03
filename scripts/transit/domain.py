@@ -8,10 +8,9 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from zoneinfo import ZoneInfo
 
 from scripts.shared.runtime import clamp, isoformat_ms
 from scripts.transit.agencies import (
@@ -37,6 +36,7 @@ from scripts.transit.transit_types import (
     TransitTripUpdateObservation,
     TransitVehicleSnapshot,
     TransitVehicleObservation,
+    gtfs_service_day_start,
 )
 
 
@@ -268,7 +268,7 @@ class TransitSnapshotService:
                 os.getenv("TRANSIT_AGENCY", default_transit_agency_key())
             )
             system_name = os.getenv("TRANSIT_SYSTEM_NAME", adapter.system_name)
-            default_feed_paths = adapter.default_feed_paths()
+            default_feed_paths = adapter.default_runtime_feed_paths()
             config = TransitRuntimeConfig(
                 system_name=system_name,
                 agency_key=os.getenv("TRANSIT_AGENCY", adapter.key),
@@ -412,6 +412,7 @@ class TransitSnapshotService:
             ],
             "available": {"live": any(configured.values()), "replay": False},
             "configured_feeds": configured,
+            "capabilities": get_transit_agency_adapter(self.cfg.agency_key).capability_flags(),
             "agency_key": self.cfg.agency_key,
             "traces": [],
             "trace_ids": [],
@@ -537,7 +538,18 @@ class TransitSnapshotService:
             event_overlays=event_overlays,
         )
         recurring = _build_recurring_signatures(route_regimes)
-        feed_status = _build_feed_status(bundle, errors, agency_key=self.cfg.agency_key)
+        feed_status = _build_feed_status(
+            bundle,
+            errors,
+            agency_key=self.cfg.agency_key,
+            realtime_configured=any(
+                [
+                    self.cfg.vehicle_positions_feed,
+                    self.cfg.trip_updates_feed,
+                    self.cfg.alerts_feed,
+                ]
+            ),
+        )
         health = _build_health_payload(
             system_name=self.cfg.system_name,
             route_rows=route_rows,
@@ -1890,7 +1902,11 @@ def _build_recurring_signatures(
 
 
 def _build_feed_status(
-    bundle: TransitRealtimeBundle, errors: Sequence[str], *, agency_key: str
+    bundle: TransitRealtimeBundle,
+    errors: Sequence[str],
+    *,
+    agency_key: str,
+    realtime_configured: bool,
 ) -> Dict[str, Any]:
     latest_timestamp_ms = bundle.latest_timestamp_ms()
     return TransitFeedStatus(
@@ -1901,7 +1917,9 @@ def _build_feed_status(
         trip_update_count=len(bundle.trip_updates),
         alert_count=len(bundle.alerts),
         collection_source=bundle.collection_source,
-        status="ok" if not errors else "degraded",
+        status=("unavailable" if not realtime_configured else "ok")
+        if not errors
+        else "degraded",
     ).to_json()
 
 
@@ -1992,22 +2010,18 @@ def _route_upcoming_service_reason(
     now_ms: int,
     timezone_name: str,
 ) -> Optional[str]:
-    if route_id in {"network", "unassigned"} or not catalog.calendar:
+    if route_id in {"network", "unassigned"} or not catalog.has_service_calendar:
         return None
-    try:
-        zone = ZoneInfo(timezone_name)
-    except Exception:
-        zone = timezone.utc
+    zone = catalog.service_timezone(timezone_name)
     local_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=zone)
     current_date = local_dt.date()
-    seconds_of_day = (local_dt.hour * 3600) + (local_dt.minute * 60) + local_dt.second
 
     current_window = catalog.route_service_window(
         route_id, direction_id=direction_id, service_date=current_date
     )
     if current_window:
         start_seconds, _ = current_window
-        if seconds_of_day < start_seconds:
+        if now_ms < (gtfs_service_day_start(current_date, zone) + start_seconds) * 1000:
             return "service_starts_later"
 
     next_date = current_date + timedelta(days=1)

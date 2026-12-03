@@ -1,6 +1,6 @@
 # Live Deployment
 
-This runbook covers the hosted MBTA live deployment behind `sepdynamics.co`.
+This runbook covers the hosted Compose live deployment behind `sepdynamics.co`.
 The host checkout is expected at `~/transit`.
 
 This file is the single deployment reference and includes the current stack audit
@@ -27,8 +27,9 @@ Docker Compose is the sole production application runtime. The legacy
 `ops/systemd/` material is backend-only recovery reference and must not run
 alongside the Compose `archive`, `ingest`, or `api` services.
 
-The live host is not a seeded demo environment. It shows current MBTA public
-feed state at production-like scale.
+The live host is not a seeded demo environment. The base compose defaults to
+MBTA, but the currently deployed live override selects LA Metro; verify the
+agency in the rendered compose configuration before describing production data.
 
 ---
 
@@ -67,7 +68,7 @@ bunching, or telemetry quality are the active evidence.
 
 ### Executive Summary
 
-The live MBTA stack is running, current, and aligned with the repo's documented
+The live Compose stack is running, current, and aligned with the repo's documented
 deployment shape. No critical production blockers found. The public status page
 and public status API are available over HTTPS. Valkey, API, and frontend
 containers are healthy. Host memory, swap, disk, and Valkey memory are within
@@ -191,7 +192,7 @@ and returns `Cache-Control: no-store`.
 The actual live stack matches the documented architecture:
 
 ```
-MBTA GTFS / GTFS-RT
+LA Metro GTFS / GTFS-RT
   -> archive current feed set
   -> ingest
   -> Valkey latest state + rolling history + read models
@@ -200,7 +201,7 @@ MBTA GTFS / GTFS-RT
 ```
 
 The public host is not running replay mode and is not serving seeded demo data.
-It shows current MBTA feed state.
+It shows current LA Metro feed state under the current live override.
 
 ### Resolved Findings from Prior Audit
 

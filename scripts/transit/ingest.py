@@ -222,7 +222,7 @@ class TransitIngestService:
 
 def build_parser() -> argparse.ArgumentParser:
     adapter = get_transit_agency_adapter(os.getenv("TRANSIT_AGENCY", default_transit_agency_key()))
-    default_feed_paths = adapter.default_feed_paths()
+    default_feed_paths = adapter.default_runtime_feed_paths()
     parser = argparse.ArgumentParser(description="Persist current transit feeds into Valkey")
     parser.add_argument("--redis", default=os.getenv("VALKEY_URL", "redis://localhost:6379/0"))
     parser.add_argument("--interval", type=float, default=float(os.getenv("TRANSIT_INGEST_INTERVAL_SECONDS", "5")))
@@ -267,7 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="delete durable evidence date partitions older than this many days; 0 disables pruning",
     )
     parser.add_argument("--agency", default=os.getenv("TRANSIT_AGENCY", adapter.key))
-    parser.add_argument("--system-name", default=os.getenv("TRANSIT_SYSTEM_NAME", adapter.system_name))
+    parser.add_argument("--system-name", default=os.getenv("TRANSIT_SYSTEM_NAME"))
     parser.add_argument("--static-feed", default=os.getenv("TRANSIT_GTFS_STATIC_PATH", default_feed_paths["static_gtfs"]))
     parser.add_argument(
         "--vehicle-positions-feed",

@@ -1,0 +1,13 @@
+agency_key: broomecounty
+system_name: BC Transit
+timezone: America/New_York
+archive_root: data/feeds/broomecounty
+static_feed:
+  filename: BCT_GTFS.zip
+  url: https://www.gobroomecounty.com/sites/default/files/dept/transit/BCT_GTFS.zip
+  refresh_interval_seconds: 21600
+capabilities:
+  supports_vehicle_positions: false
+  supports_trip_updates: false
+  supports_alerts: false
+  supports_realtime: false

@@ -280,3 +280,13 @@ def test_atomic_writer_cleans_partial_temp_file(
 
     assert output.read_bytes() == b"existing-artifact\n"
     assert list(tmp_path.glob(".topology.json.*")) == []
+
+
+def test_opt_in_stop_time_normalization_keeps_topology(tmp_path: Path) -> None:
+    header, *rows = GROUPED_STOP_TIMES.splitlines()
+    ordered = _write_feed(tmp_path / "ordered")
+    interleaved = _write_feed(tmp_path / "interleaved", stop_times="\n".join([header, *rows[::2], *rows[1::2]]))
+    expected = compile_gtfs_topology(ordered, feed_label="fixture")
+    actual = compile_gtfs_topology(interleaved, feed_label="fixture", normalize_stop_times=True)
+    assert actual.topology.to_dict() == expected.topology.to_dict()
+    assert actual.metadata == expected.metadata

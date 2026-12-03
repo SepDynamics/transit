@@ -15,7 +15,10 @@ from zipfile import ZipFile
 import requests
 
 from scripts.transit.transit_types import (
+    GTFSAgency,
     GTFSCalendarService,
+    GTFSFeedInfo,
+    GTFSFrequency,
     GTFSRoute,
     GTFSShapePoint,
     GTFSStaticCatalog,
@@ -28,7 +31,9 @@ from scripts.transit.transit_types import (
     TransitStopTimeUpdate,
     TransitTripUpdateObservation,
     TransitVehicleObservation,
+    parse_gtfs_date,
     normalize_trip_schedule_relationship,
+    parse_gtfs_time_to_seconds,
 )
 
 
@@ -44,7 +49,7 @@ def load_gtfs_catalog(
 ) -> GTFSStaticCatalog:
     data = _read_resource(source)
     rows_by_file: Dict[str, List[Dict[str, str]]] = {}
-    wanted_files = {"routes.txt", "trips.txt"}
+    wanted_files = {"agency.txt", "feed_info.txt", "frequencies.txt", "routes.txt", "trips.txt"}
     if include_stops:
         wanted_files.add("stops.txt")
     if include_stop_times:
@@ -52,7 +57,7 @@ def load_gtfs_catalog(
     if include_transfers:
         wanted_files.add("transfers.txt")
     if include_calendar:
-        wanted_files.add("calendar.txt")
+        wanted_files.update(("calendar.txt", "calendar_dates.txt"))
     if include_shapes:
         wanted_files.add("shapes.txt")
     if _looks_like_zip_bytes(data):
@@ -61,9 +66,11 @@ def load_gtfs_catalog(
                 basename = Path(name).name
                 if basename not in wanted_files:
                     continue
-                with archive.open(name, "r") as handle:
+                with archive.open(name, "r") as handle, io.TextIOWrapper(
+                    handle, encoding="utf-8-sig", newline=""
+                ) as text:
                     rows_by_file[basename] = list(
-                        csv.DictReader(io.TextIOWrapper(handle, encoding="utf-8-sig"))
+                        csv.DictReader(text)
                     )
     else:
         path = _coerce_path(source)
@@ -71,17 +78,31 @@ def load_gtfs_catalog(
             for name in wanted_files:
                 file_path = path / name
                 if file_path.exists():
-                    rows_by_file[name] = list(
-                        csv.DictReader(
-                            file_path.read_text(encoding="utf-8-sig").splitlines()
-                        )
-                    )
+                    with file_path.open(encoding="utf-8-sig", newline="") as text:
+                        rows_by_file[name] = list(csv.DictReader(text))
         else:
             raise ValueError(
                 "GTFS static feed must be a zip archive, directory, or bytes payload"
             )
 
     catalog = GTFSStaticCatalog(feed_label=feed_label or _default_feed_label(source))
+    for row in rows_by_file.get("agency.txt", []):
+        catalog.agencies.append(GTFSAgency(
+            agency_id=_gtfs_text(row, "agency_id"),
+            name=_gtfs_text(row, "agency_name"),
+            url=_gtfs_text(row, "agency_url"),
+            timezone_name=_gtfs_text(row, "agency_timezone"),
+            language=_gtfs_text(row, "agency_lang"),
+        ))
+    for row in rows_by_file.get("feed_info.txt", []):
+        catalog.feed_info.append(GTFSFeedInfo(
+            publisher_name=_gtfs_text(row, "feed_publisher_name"),
+            publisher_url=_gtfs_text(row, "feed_publisher_url"),
+            language=_gtfs_text(row, "feed_lang"),
+            start_date=_gtfs_text(row, "feed_start_date"),
+            end_date=_gtfs_text(row, "feed_end_date"),
+            version=_gtfs_text(row, "feed_version"),
+        ))
     for row in rows_by_file.get("routes.txt", []):
         route = GTFSRoute(
             route_id=str(row.get("route_id") or "").strip(),
@@ -126,7 +147,7 @@ def load_gtfs_catalog(
         stop_time = GTFSStopTime(
             trip_id=trip_id,
             stop_id=str(row.get("stop_id") or "").strip(),
-            stop_sequence=int(row.get("stop_sequence") or 0),
+            stop_sequence=_optional_int(row.get("stop_sequence")) or 0,
             arrival_time=_string_or_none(row.get("arrival_time")),
             departure_time=_string_or_none(row.get("departure_time")),
         )
@@ -162,18 +183,45 @@ def load_gtfs_catalog(
     for row in rows_by_file.get("calendar.txt", []):
         service = GTFSCalendarService(
             service_id=str(row.get("service_id") or "").strip(),
-            start_date=_string_or_none(row.get("start_date")),
-            end_date=_string_or_none(row.get("end_date")),
-            monday=int(row.get("monday") or 0),
-            tuesday=int(row.get("tuesday") or 0),
-            wednesday=int(row.get("wednesday") or 0),
-            thursday=int(row.get("thursday") or 0),
-            friday=int(row.get("friday") or 0),
-            saturday=int(row.get("saturday") or 0),
-            sunday=int(row.get("sunday") or 0),
+            start_date=_gtfs_text(row, "start_date"),
+            end_date=_gtfs_text(row, "end_date"),
+            monday=_optional_int(row.get("monday")) or 0,
+            tuesday=_optional_int(row.get("tuesday")) or 0,
+            wednesday=_optional_int(row.get("wednesday")) or 0,
+            thursday=_optional_int(row.get("thursday")) or 0,
+            friday=_optional_int(row.get("friday")) or 0,
+            saturday=_optional_int(row.get("saturday")) or 0,
+            sunday=_optional_int(row.get("sunday")) or 0,
         )
         if service.service_id:
             catalog.calendar[service.service_id] = service
+
+    for row in rows_by_file.get("calendar_dates.txt", []):
+        service_id = _gtfs_text(row, "service_id")
+        service_date = parse_gtfs_date(_gtfs_text(row, "date"))
+        exception_type = _optional_int(row.get("exception_type"))
+        if service_id and service_date and exception_type in (1, 2):
+            catalog.calendar_exceptions.setdefault(service_date, {})[service_id] = exception_type
+
+    for row in rows_by_file.get("frequencies.txt", []):
+        trip_id = _gtfs_text(row, "trip_id")
+        start_time = row.get("start_time") or ""
+        end_time = row.get("end_time") or ""
+        start_seconds = parse_gtfs_time_to_seconds(start_time)
+        end_seconds = parse_gtfs_time_to_seconds(end_time)
+        headway_seconds = _optional_int(row.get("headway_secs"))
+        if (
+            trip_id and start_seconds is not None and end_seconds is not None
+            and start_seconds < end_seconds and headway_seconds is not None and headway_seconds > 0
+        ):
+            catalog.frequencies_by_trip.setdefault(trip_id, []).append(GTFSFrequency(
+                start_time=start_time,
+                end_time=end_time,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                headway_seconds=headway_seconds,
+                exact_times=_optional_int(row.get("exact_times")) == 1,
+            ))
 
     for row in rows_by_file.get("shapes.txt", []):
         shape_id = str(row.get("shape_id") or "").strip()
@@ -191,6 +239,10 @@ def load_gtfs_catalog(
         catalog.shapes[shape_id] = points
 
     return catalog
+
+
+def _gtfs_text(row: Mapping[str, str], key: str) -> Optional[str]:
+    return (row.get(key) or "").strip() or None
 
 
 def load_gtfs_realtime_resource(
